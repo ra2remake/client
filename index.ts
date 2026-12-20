@@ -1,0 +1,239 @@
+import { check, record } from '@ra2remake/engine/packages/contracts/data.js'
+import type { InputPort } from '@ra2remake/engine/packages/contracts/protocol.js'
+import type { Pack } from '@ra2remake/engine/packages/content/index.js'
+import { NetworkOutput } from '@ra2remake/engine/apps/network-output.js'
+import {
+  networkVersion,
+  type Inventory,
+  type ClientMessage,
+  type ServerMessage,
+  type Start,
+  type ViewGrant,
+} from '@ra2remake/engine/apps/network.js'
+import { scenario } from '@ra2remake/engine/apps/play.js'
+import { briefing } from '@ra2remake/engine/apps/briefing.js'
+import type { LocalMatch } from '@ra2remake/engine/apps/local-match.js'
+export * from '@ra2remake/engine/apps/network.js'
+
+export type LobbyMessage =
+  | Exclude<ServerMessage, { type: 'frame' | 'results' | 'projection' }>
+  | { type: 'disconnect'; reason: string }
+
+// The only writable side of an online seat. The server assigns actual
+// command sequence numbers, including after resuming a saved game.
+export class NetworkInput implements InputPort {
+  private next = 0
+  constructor(
+    private readonly room: string,
+    private readonly send: (message: ClientMessage) => void,
+  ) {}
+  submit(intent: Parameters<InputPort['submit']>[0]) {
+    this.send({ type: 'input', room: this.room, intent })
+    return ++this.next
+  }
+}
+function serverOnly(): never {
+  throw Error('SERVER_AUTHORITY')
+}
+
+// Compile local presentation and public rules for the verified map. No local
+// simulation, bot or player-switching grant is created for a live session.
+export class OnlineSeat {
+  output: NetworkOutput
+  grant: ViewGrant
+  onView: () => void = () => {}
+  readonly input: NetworkInput
+  readonly match: LocalMatch
+  private result: Extract<ServerMessage, { type: 'results' }>['results'] | undefined
+  private live = true
+  onFrame: () => void = () => {}
+  constructor(
+    readonly start: Start,
+    packs: readonly Pack[],
+    map: string,
+    private readonly send: (message: ClientMessage) => void,
+    canPlay: () => boolean,
+  ) {
+    const { compiled } = scenario(packs, map, true)
+    const { rules, lock } = compiled
+    check(lock.simulationHash === start.hash, 'INCOMPATIBLE_RULES')
+    const { room, player } = start
+    this.grant = start.grant
+    this.output = new NetworkOutput(player, start.view)
+    this.input = new NetworkInput(room.id, send)
+    const strategies = room.seats.map((s) => s.bot ?? 'manual')
+    const self = this
+    const port: LocalMatch = {
+      rules,
+      labels: compiled.presentation,
+      terrain: briefing(rules),
+      players: rules.map.players,
+      simulationHash: lock.simulationHash,
+      presentationHash: lock.presentationHash,
+      presentationChanged: false,
+      strategies,
+      replay: undefined,
+      initialNotes: () => null,
+      get nextTick() {
+        return self.output.port.query().nextTick
+      },
+      get ended() {
+        return !!self.result
+      },
+      overview() {
+        check(self.grant.focus === 0, 'FORBIDDEN_SEAT')
+        return self.output.port
+      },
+      observe(id) {
+        check(id === self.output.player, 'FORBIDDEN_SEAT')
+        return self.output.port
+      },
+      send: (id, intent) => {
+        if (this.grant.readOnly || id !== player || !this.live || this.result || !canPlay()) return false
+        this.input.submit(intent)
+        return true
+      },
+      automated: (id) => strategies[id - 1] !== 'manual',
+      takeOver: () => false,
+      advance: serverOnly,
+      saveGame: serverOnly,
+      recording: serverOnly,
+      rewind: serverOnly,
+      bookmark: serverOnly,
+      stateHash: serverOnly,
+      results: () => {
+        check(this.result, 'MATCH_IN_PROGRESS')
+        return this.result
+      },
+      close: () => {
+        this.live = false
+        this.onFrame = () => {}
+        this.onView = () => {}
+        this.output.close()
+      },
+    }
+    this.match = Object.freeze(port)
+  }
+  focus(player: number) {
+    check(this.grant.readOnly && this.grant.choices.includes(player), 'FORBIDDEN_SEAT')
+    this.send({ type: 'focus', room: this.start.room.id, player })
+  }
+  apply(packet: Extract<ServerMessage, { type: 'frame' | 'results' | 'projection' }>) {
+    if (!this.live) return
+    if (packet.type === 'frame') {
+      this.output.accept(packet)
+      this.onFrame()
+    } else if (packet.type === 'projection') {
+      this.output.close()
+      this.grant = packet.grant
+      this.output = new NetworkOutput(packet.view.info.player, packet.view)
+      this.onView()
+    } else this.result = packet.results
+  }
+}
+
+export class Connection {
+  private socket: WebSocket | undefined
+  private active: OnlineSeat | undefined
+  private playing = false
+  private pendingResult: Extract<ServerMessage, { type: 'results' }> | undefined
+  private start: Start | undefined
+  constructor(private readonly receive: (message: LobbyMessage) => void) {}
+  private release() {
+    this.playing = false
+    this.pendingResult = undefined
+    this.start = undefined
+    this.active?.match.close()
+    this.active = undefined
+  }
+  get connected() {
+    return this.socket?.readyState === WebSocket.OPEN
+  }
+  connect(address: string, user: string, inventory: Inventory) {
+    const url = new URL(address)
+    check(['ws:', 'wss:'].includes(url.protocol) && !url.username && !url.password, 'INVALID_ADDRESS')
+    this.close()
+    const socket = (this.socket = new WebSocket(url))
+    let reason = 'CONNECTION_LOST'
+    socket.addEventListener('open', () => {
+      if (socket === this.socket)
+        this.send({ type: 'hello', version: networkVersion, user, ...inventory })
+    })
+    socket.addEventListener('message', (event) => {
+      if (socket !== this.socket) return
+      try {
+        const packet: ServerMessage = JSON.parse(String(event.data))
+        check(record(packet as unknown) && typeof packet.type === 'string', 'INVALID_MESSAGE')
+        if (packet.type === 'welcome') check(packet.version === networkVersion, 'INCOMPATIBLE_PROTOCOL')
+        if (packet.type === 'results' && !this.active && this.start) {
+          this.pendingResult = packet
+          return
+        }
+        if (packet.type === 'frame' || packet.type === 'results' || packet.type === 'projection') {
+          check(this.active, 'NOT_PLAYING')
+          this.active.apply(packet)
+          return
+        }
+        if (packet.type === 'begin') {
+          check(!this.start, 'UNEXPECTED_START')
+          this.start = packet
+        }
+        if (packet.type === 'room')
+          this.playing = packet.room.id === this.start?.room.id && packet.room.phase === 'playing'
+        if (packet.type === 'left') {
+          this.playing = false
+          try {
+            this.receive(packet)
+          } finally {
+            this.release()
+          }
+        } else this.receive(packet)
+      } catch (error) {
+        reason = error instanceof Error ? error.message : 'INVALID_MESSAGE'
+        socket.close()
+      }
+    })
+    socket.addEventListener('error', () => {
+      reason = 'CONNECTION_FAILED'
+    })
+    socket.addEventListener('close', () => {
+      if (socket !== this.socket) return
+      this.socket = undefined
+      this.playing = false
+      try {
+        this.receive({ type: 'disconnect', reason })
+      } finally {
+        this.release()
+      }
+    })
+  }
+  bind(start: Start, packs: readonly Pack[], map: string) {
+    check(start === this.start && this.connected && !this.active, 'STALE_START')
+    const seat = new OnlineSeat(
+      start,
+      packs,
+      map,
+      (m) => this.send(m),
+      () => this.playing && this.connected,
+    )
+    if (this.pendingResult) seat.apply(this.pendingResult)
+    this.active = seat
+    return seat
+  }
+  ready(seat: OnlineSeat) {
+    check(seat === this.active && seat.start === this.start, 'STALE_START')
+    if (seat.match.ended) return
+    this.send({ type: 'ready', room: seat.start.room.id, hash: seat.match.simulationHash })
+  }
+  send(packet: ClientMessage) {
+    const socket = this.socket
+    check(socket && this.connected, 'NOT_CONNECTED')
+    socket.send(JSON.stringify(packet))
+  }
+  close() {
+    const socket = this.socket
+    this.socket = undefined
+    this.release()
+    socket?.close()
+  }
+}
