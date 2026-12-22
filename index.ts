@@ -39,6 +39,11 @@ function serverOnly(): never {
 // Compile local presentation and public rules for the verified map. No local
 // simulation, bot or player-switching grant is created for a live session.
 export class OnlineSeat {
+  onSignal: (message: Extract<ServerMessage, { type: 'beacons' | 'taunt' }>) => void = () => {}
+  signal(message: import('@ra2remake/engine/apps/network.js').FieldMessage) {
+    if (this.live && !this.result && !this.grant.readOnly && this.canPlay())
+      this.send({ ...message, room: this.start.room.id })
+  }
   output: NetworkOutput
   grant: ViewGrant
   onView: () => void = () => {}
@@ -52,7 +57,7 @@ export class OnlineSeat {
     packs: readonly Pack[],
     map: string,
     private readonly send: (message: ClientMessage) => void,
-    canPlay: () => boolean,
+    private readonly canPlay: () => boolean,
   ) {
     const { compiled } = scenario(packs, map, true)
     const { rules, lock } = compiled
@@ -94,7 +99,6 @@ export class OnlineSeat {
         return true
       },
       automated: (id) => strategies[id - 1] !== 'manual',
-      takeOver: () => false,
       advance: serverOnly,
       saveGame: serverOnly,
       recording: serverOnly,
@@ -107,6 +111,7 @@ export class OnlineSeat {
       },
       close: () => {
         this.live = false
+        this.onSignal = () => {}
         this.onFrame = () => {}
         this.onView = () => {}
         this.output.close()
@@ -165,6 +170,10 @@ export class Connection {
         const packet: ServerMessage = JSON.parse(String(event.data))
         check(record(packet as unknown) && typeof packet.type === 'string', 'INVALID_MESSAGE')
         if (packet.type === 'welcome') check(packet.version === networkVersion, 'INCOMPATIBLE_PROTOCOL')
+        if (packet.type === 'taunt' || packet.type === 'beacons') {
+          this.active?.onSignal(packet)
+          return
+        }
         if (packet.type === 'results' && !this.active && this.start) {
           this.pendingResult = packet
           return
