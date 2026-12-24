@@ -3,6 +3,8 @@ import type { InputPort } from '@ra2remake/engine/packages/contracts/protocol.js
 import type { Pack } from '@ra2remake/engine/packages/content/index.js'
 import { NetworkOutput } from '@ra2remake/engine/apps/network-output.js'
 import {
+  maxClientMessageLength,
+  maxInputBatch,
   networkVersion,
   type Inventory,
   type ClientMessage,
@@ -93,12 +95,20 @@ export class OnlineSeat {
         check(id === self.output.player, 'FORBIDDEN_SEAT')
         return self.output.port
       },
+      chart(id) {
+        return port.observe(id).query()
+      },
       send: (id, intent) => {
         if (this.grant.readOnly || id !== player || !this.live || this.result || !canPlay()) return false
         this.input.submit(intent)
         return true
       },
       automated: (id) => strategies[id - 1] !== 'manual',
+      sendBatch: (id, intents) => {
+        if (this.grant.readOnly || id !== player || !this.live || this.result || !canPlay()) return false
+        for (const intent of intents) this.input.submit(intent)
+        return true
+      },
       advance: serverOnly,
       saveGame: serverOnly,
       recording: serverOnly,
@@ -137,8 +147,59 @@ export class OnlineSeat {
   }
 }
 
+// A selection can submit hundreds of commands synchronously. Capture the
+// intent immediately, then write them in order before the next event, a
+// control message or a disconnect. Never combine rooms or socket lifetimes.
+export class ClientSender {
+  private pending: { room: string; prefix: string; intents: string[]; length: number } | undefined
+  constructor(private readonly write: (data: string) => void) {}
+  send(packet: ClientMessage) {
+    if (packet.type !== 'input') {
+      this.flush()
+      this.write(JSON.stringify(packet))
+      return
+    }
+    const intent = JSON.stringify(packet.intent)
+    check(intent, 'INVALID_INPUT')
+    const p = this.pending
+    if (
+      p &&
+      p.room === packet.room &&
+      p.intents.length < maxInputBatch &&
+      p.length + 1 + intent.length <= maxClientMessageLength
+    ) {
+      p.intents.push(intent)
+      p.length += 1 + intent.length
+      return
+    }
+    this.flush()
+    const room = packet.room
+    const prefix = '{"type":"inputs","room":' + JSON.stringify(room) + ',"intents":['
+    const batch = (this.pending = {
+      room,
+      prefix,
+      intents: [intent],
+      length: prefix.length + intent.length + 2,
+    })
+    queueMicrotask(() => {
+      if (batch === this.pending) this.flush()
+    })
+  }
+  flush() {
+    const p = this.pending
+    if (!p) return
+    this.pending = undefined
+    this.write(
+      p.intents.length === 1
+        ? '{"type":"input","room":' + JSON.stringify(p.room) + ',"intent":' + p.intents[0] + '}'
+        : p.prefix + p.intents.join(',') + ']}',
+    )
+  }
+}
+
 export class Connection {
   private socket: WebSocket | undefined
+  private sender: ClientSender | undefined
   private active: OnlineSeat | undefined
   private playing = false
   private pendingResult: Extract<ServerMessage, { type: 'results' }> | undefined
@@ -159,6 +220,9 @@ export class Connection {
     check(['ws:', 'wss:'].includes(url.protocol) && !url.username && !url.password, 'INVALID_ADDRESS')
     this.close()
     const socket = (this.socket = new WebSocket(url))
+    this.sender = new ClientSender((data) => {
+      if (socket.readyState === WebSocket.OPEN) socket.send(data)
+    })
     let reason = 'CONNECTION_LOST'
     socket.addEventListener('open', () => {
       if (socket === this.socket)
@@ -208,6 +272,7 @@ export class Connection {
     socket.addEventListener('close', () => {
       if (socket !== this.socket) return
       this.socket = undefined
+      this.sender = undefined
       this.playing = false
       try {
         this.receive({ type: 'disconnect', reason })
@@ -235,12 +300,13 @@ export class Connection {
     this.send({ type: 'ready', room: seat.start.room.id, hash: seat.match.simulationHash })
   }
   send(packet: ClientMessage) {
-    const socket = this.socket
-    check(socket && this.connected, 'NOT_CONNECTED')
-    socket.send(JSON.stringify(packet))
+    check(this.sender && this.connected, 'NOT_CONNECTED')
+    this.sender.send(packet)
   }
   close() {
     const socket = this.socket
+    this.sender?.flush()
+    this.sender = undefined
     this.socket = undefined
     this.release()
     socket?.close()
